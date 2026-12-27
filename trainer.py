@@ -220,7 +220,8 @@ class BertNerTagger(pl.LightningModule):
         loss = torch.masked_select(loss, real_span_mask_ltoken.bool())
 
         # print("1 loss: ", loss)
-        loss= torch.mean(loss)
+        # A batch of fully truncated words has no supervised spans.
+        loss = loss.mean() if loss.numel() else loss.sum()
         # print("loss: ", loss)
         predict = self.classifier(all_span_rep) # shape: (bs, n_span, n_class)
 
