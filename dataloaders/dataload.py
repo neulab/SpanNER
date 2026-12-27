@@ -2,6 +2,7 @@
 
 
 import json
+from bisect import bisect_right
 import torch
 from tokenizers import BertWordPieceTokenizer,ByteLevelBPETokenizer
 from tokenizers.processors import TemplateProcessing,BertProcessing
@@ -35,8 +36,8 @@ class BERTNERDataset(Dataset):
 		self.args = args
 
 		self.max_spanLen = self.args.max_spanLen
-		minus = int((self.max_spanLen + 1) * self.max_spanLen / 2)
-		self.max_num_span = self.max_length * self.max_spanLen - minus
+		width = min(self.max_spanLen, self.max_length - 1)
+		self.max_num_span = self.max_length * width - width * (width + 1) // 2
 		self.dataname = self.args.dataname
 		self.spancase2idx_dic = {}
 
@@ -45,23 +46,9 @@ class BERTNERDataset(Dataset):
 
 	def __getitem__(self, item):
 		"""
-		Args:
-			item: int, idx
-		Returns:
-			tokens: tokens of query + context, [seq_len]
-			token_type_ids: token type ids, 0 for query, 1 for context, [seq_len]
-			start_labels: start labels of NER in tokens, [seq_len]
-			end_labels: end labels of NER in tokens, [seq_len]
-			label_mask: label mask, 1 for counting into loss, 0 for ignoring. [seq_len]
-			match_labels: match labels, [seq_len, seq_len]
-			sample_idx: sample id
-			label_idx: label id
-
+		Return token tensors, aligned span features, and word-level metadata.
+		All real spans use inclusive endpoints and exclude special tokens.
 		"""
-		cls_tok = "[CLS]"
-		sep_tok = "[SEP]"
-
-		# begin{get the label2idx dictionary}
 		label2idx = {}
 		label2idx_list = self.args.label2idx_list
 		for labidx in label2idx_list:
@@ -80,110 +67,43 @@ class BERTNERDataset(Dataset):
 		data = self.all_data[item]
 		tokenizer = self.tokenzier
 
-		context = data["context"].strip()
-		if '\u200b' in context:
-			context = context.replace('\u200b', '')
-		elif '\ufeff' in context:
-			context = context.replace('\ufeff', '')
-		elif '  ' in context:
-			context = context.replace('  ', ' ')
+		# Use the same whitespace boundaries for tokenization and annotated words.
+		words = data["context"].split()
+		encoded = tokenizer.encode(" ".join(words), add_special_tokens=True)
+		candidates = enumerate_spans(words, max_span_width=self.max_spanLen)
+		all_span_idxs_ltoken, all_span_word, labels, all_span_idxs = self.convert2tokenIdx(
+			words, encoded.ids, encoded.type_ids, encoded.offsets, candidates,
+			data["span_posLabel"], return_word_spans=True)
 
-		span_idxLab = data["span_posLabel"]
+		# Truncation can remove spans in the middle of the enumeration. Build
+		# every field from the same retained word spans, never from a prefix.
+		span_label_ltoken = [label2idx[label] for label in labels.values()]
+		all_span_weights = [
+			1.0 if "{};{}".format(i, j) in data["span_posLabel"] else self.args.neg_span_weight
+			for i, j in all_span_idxs
+		]
+		all_span_lens = [j - i + 1 for i, j in all_span_idxs]
+		morph_idxs = self.case_feature_tokenLevel(morph2idx, all_span_idxs, words, self.max_spanLen)
+		real_span_mask_ltoken = [1] * len(all_span_idxs)
 
-		sidxs = []
-		eidxs = []
-		for seidx, label in span_idxLab.items():
-			sidx, eidx = seidx.split(';')
-			sidxs.append(int(sidx))
-			eidxs.append(int(eidx))
+		tokens = encoded.ids[:self.max_length]
+		type_ids = encoded.type_ids[:self.max_length]
+		if len(encoded.ids) > self.max_length:
+			tokens[-1] = tokenizer.token_to_id("[SEP]")
 
-		# add space offsets
-		words = context.split()
-
-		# convert the span position into the character index, space is also a position.
-		pos_span_idxs = []
-		for sidx, eidx in zip(sidxs, eidxs):
-			pos_span_idxs.append((sidx, eidx))
-
-		# all span (sidx, eidx)
-		all_span_idxs = enumerate_spans(context.split(), offset=0, max_span_width=self.args.max_spanLen)
-
-		# begin{compute the span weight}
-		all_span_weights = []
-		for span_idx in all_span_idxs:
-			weight = self.args.neg_span_weight
-			if span_idx in pos_span_idxs:
-				weight=1.0
-			all_span_weights.append(weight)
-		# end{compute the span weight}
-
-		all_span_lens = []
-		for idxs in all_span_idxs:
-			sid, eid = idxs
-			slen = eid - sid + 1
-			all_span_lens.append(slen)
-
-
-		morph_idxs = self.case_feature_tokenLevel(morph2idx, all_span_idxs, words,self.args.max_spanLen)
-
-
-		context_tokens = tokenizer.encode(context, add_special_tokens=True)
-		tokens = context_tokens.ids  # subword index
-		type_ids = context_tokens.type_ids  # the split of two sentence on the subword-level, 0 for first sent, 1 for the second sent
-		offsets = context_tokens.offsets  # the subword's start-index and end-idx of the character-level.
-
-		all_span_idxs_ltoken, all_span_word, all_span_idxs_new_label = self.convert2tokenIdx(words, tokens, type_ids,
-																							 offsets, all_span_idxs,
-																							 span_idxLab)
-		span_label_ltoken = []
-		for seidx_str, label in all_span_idxs_new_label.items():
-			span_label_ltoken.append(label2idx[label])
-
-
-		'''
-		an example of tokens, type_ids, and offsets value.
-		inputs: 
-			query = "you are beautiful ."
-			context = 'i love you .'
-
-		outputs:
-			tokens:  [101, 2017, 2024, 3376, 1012, 102, 1045, 2293, 2017, 1012, 102]
-			type_ids:  [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
-			offsets:  [(0, 0), (0, 3), (4, 7), (8, 17), (18, 19), (0, 0), (0, 1), (2, 6), (7, 10), (11, 12), (0, 0)]
-			query_context_tokens.tokens: ['[CLS]', 'you', 'are', 'beautiful', '.', '[SEP]', 'i', 'love', 'you', '.', '[SEP]']
-			query_context_tokens.words:  [None, 0, 1, 2, 3, None, 0, 1, 2, 3, None]
-		'''
-
-		# # the max-end-index should not exceed the max-length.
-		# all_span_idxs_ltoken
-
-		# return  tokens, type_ids, all_span_idxs_ltoken, pos_span_mask_ltoken
-		tokens = tokens[: self.max_length]
-		type_ids = type_ids[: self.max_length]
-		all_span_idxs_ltoken = all_span_idxs_ltoken[:self.max_num_span]
-		span_label_ltoken = span_label_ltoken[:self.max_num_span]
-		all_span_lens = all_span_lens[:self.max_num_span]
-		morph_idxs = morph_idxs[:self.max_num_span]
-		all_span_weights = all_span_weights[:self.max_num_span]
-
-		# make sure last token is [SEP]
-		sep_token = tokenizer.token_to_id(sep_tok)
-		if tokens[-1] != sep_token:
-			assert len(tokens) == self.max_length
-			tokens = tokens[:-1] + [sep_token]
-
-		# padding to the max length.
-		import numpy as np
-		real_span_mask_ltoken = np.ones_like(span_label_ltoken)
 		if self.pad_to_maxlen:
 			tokens = self.pad(tokens, 0)
 			type_ids = self.pad(type_ids, 1)
-			all_span_idxs_ltoken = self.pad(all_span_idxs_ltoken, value=(0, 0), max_length=self.max_num_span)
-			real_span_mask_ltoken = self.pad(real_span_mask_ltoken, value=0, max_length=self.max_num_span)
-			span_label_ltoken = self.pad(span_label_ltoken, value=0, max_length=self.max_num_span)
-			all_span_lens = self.pad(all_span_lens, value=0, max_length=self.max_num_span)
-			morph_idxs = self.pad(morph_idxs, value=0, max_length=self.max_num_span)
-			all_span_weights = self.pad(all_span_weights, value=0, max_length=self.max_num_span)
+
+		# The collator needs a span axis even when no whole word fits.
+		if self.pad_to_maxlen or not all_span_idxs:
+			size = self.max_num_span if self.pad_to_maxlen else 1
+			self.pad(all_span_idxs_ltoken, (0, 0), size)
+			self.pad(real_span_mask_ltoken, 0, size)
+			self.pad(span_label_ltoken, 0, size)
+			self.pad(all_span_lens, 0, size)
+			self.pad(morph_idxs, [0] * self.max_spanLen, size)
+			self.pad(all_span_weights, 0, size)
 
 		tokens = torch.LongTensor(tokens)
 		type_ids = torch.LongTensor(type_ids)  # use to split the first and second sentence.
@@ -194,7 +114,6 @@ class BERTNERDataset(Dataset):
 		morph_idxs = torch.LongTensor(morph_idxs)
 		all_span_weights = torch.Tensor(all_span_weights)
 
-		min_idx = np.max(np.array(all_span_idxs_ltoken))
 
 
 		return [
@@ -288,56 +207,39 @@ class BERTNERDataset(Dataset):
 			lst.append(value)
 		return lst
 
-	def convert2tokenIdx(self, words, tokens, type_ids, offsets, span_idxs, span_idxLab):
-		# convert the all the span_idxs from word-level to token-level
-		max_length = self.max_length
-		sidxs = [x1 + sum([len(w) for w in words[:x1]]) for (x1, x2) in span_idxs]
-		eidxs = [x2 + sum([len(w) for w in words[:x2 + 1]]) for (x1, x2) in span_idxs]
+	def convert2tokenIdx(self, words, tokens, type_ids, offsets, span_idxs, span_idxLab,
+						 return_word_spans=False):
+		# Assign pieces to original words by overlap. A normalizer can drop
+		# characters (e.g. a combining accent) at a word boundary.
+		starts, ends = [], []
+		start = 0
+		for word in words:
+			starts.append(start)
+			ends.append(start + len(word))
+			start = ends[-1] + 1
 
-		span_idxs_new_label = {}
-		for ns, ne, ose in zip(sidxs, eidxs, span_idxs):
-			os, oe = ose
-			oes_str = "{};{}".format(os, oe)
-			nes_str = "{};{}".format(ns, ne)
-			if oes_str in span_idxLab:
-				label = span_idxLab[oes_str]
-				span_idxs_new_label[nes_str] = label
-			else:
-				span_idxs_new_label[nes_str] = 'O'
-
-		origin_offset2token_sidx = {}
-		origin_offset2token_eidx = {}
-		for token_idx in range(len(tokens)):
-			# skip query tokens
-			token_start, token_end = offsets[token_idx]
-
-			# skip [CLS] or [SEP]
-			if token_start == token_end == 0:
+		first, last = {}, {}
+		for pos, (left, right) in enumerate(offsets):
+			if left == right:
 				continue
-			origin_offset2token_sidx[token_start] = token_idx
-			origin_offset2token_eidx[token_end] = token_idx
+			word = bisect_right(ends, left)
+			if word < len(words) and right > starts[word]:
+				first.setdefault(word, pos)
+				last[word] = pos
 
-		# convert the position from character-level to token-level.
-		span_new_sidxs = []
-		span_new_eidxs = []
-		n_span_keep = 0
-
-		for start, end in zip(sidxs, eidxs):
-			if origin_offset2token_eidx[end] > max_length - 1 or origin_offset2token_sidx[
-				start] > max_length - 1:
+		token_spans, span_words, labels, kept = [], [], {}, []
+		for i, j in span_idxs:
+			# The last token position is reserved for [SEP]. Skip spans
+			# crossing a word the tokenizer discarded altogether.
+			if j not in last or last[j] >= self.max_length - 1:
 				continue
-			span_new_sidxs.append(origin_offset2token_sidx[start])
-			span_new_eidxs.append(origin_offset2token_eidx[end])
-			n_span_keep += 1
+			if any(k not in first for k in range(i, j + 1)):
+				continue
+			kept.append((i, j))
+			token_spans.append((first[i], last[j]))
+			span_words.append(words[i:j + 1])
+			key = "{};{}".format(starts[i], ends[j])
+			labels[key] = span_idxLab.get("{};{}".format(i, j), "O")
 
-		all_span_word = []
-		for (sidx, eidx) in span_idxs:
-			all_span_word.append(words[sidx:eidx + 1])
-		all_span_word = all_span_word[:n_span_keep + 1]
-
-		span_idxs_ltoken = []
-		for sidx, eidx in zip(span_new_sidxs, span_new_eidxs):
-			span_idxs_ltoken.append((sidx, eidx))
-
-
-		return span_idxs_ltoken, all_span_word, span_idxs_new_label
+		result = token_spans, span_words, labels
+		return result + (kept,) if return_word_spans else result
